@@ -120,28 +120,168 @@ __simd_vf__ inline void PublicRowsVF(
     }
 }
 
+template<int Rows, bool Nz>
+__simd_callee__ inline void StoreGramOperand(
+    __ubuf__ bfloat16_t* dst, AscendC::Reg::RegTensor<float>& value,
+    AscendC::Reg::MaskReg& mask, AscendC::Reg::MaskReg& packedMask) {
+    if constexpr (Nz) {
+        using namespace AscendC;
+        using namespace AscendC::Reg;
+        static constexpr CastTrait trait = {RegLayout::ZERO, SatMode::SAT,
+                                    MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+        RegTensor<bfloat16_t> rounded, dense, unused;
+        Cast<bfloat16_t, float, trait>(rounded, value, mask);
+        DeInterleave(dense, unused, rounded, rounded);
+        // Each 32-byte block advances to the same row in the next NZ fractal.
+        StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(dst, dense, Rows, packedMask);
+    } else {
+        StoreRounded(dst, value, mask);
+    }
+}
+
+#ifdef KDA_950_PRE_SOLVE
 template<int Rows>
+__simd_vf__ inline void NormSumsVF(
+    __ubuf__ bfloat16_t* q, __ubuf__ bfloat16_t* k, __ubuf__ float* norms) {
+    using namespace AscendC::Reg;
+    static constexpr CastTrait up = {RegLayout::ZERO, SatMode::SAT,
+        MaskMergeMode::ZEROING, RoundMode::CAST_NONE};
+    uint32_t lanes = 64, scalar = 1;
+    auto mask = UpdateMask<float>(lanes);
+    auto single = UpdateMask<float>(scalar);
+    RegTensor<bfloat16_t> lo, hi;
+    RegTensor<float> l, h, sum;
+    for (int input = 0; input < 2; ++input) {
+        auto src = input == 0 ? q : k;
+        for (int row = 0; row < Rows; ++row) {
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(lo, src + row * 128);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(hi, src + row * 128 + 64);
+            Cast<float, bfloat16_t, up>(l, lo, mask);
+            Cast<float, bfloat16_t, up>(h, hi, mask);
+            Mul(l, l, l, mask); Mul(h, h, h, mask);
+            Add(l, l, h, mask);
+            Reduce(sum, l, mask);
+            StoreAlign<float, StoreDist::DIST_FIRST_ELEMENT_B32>(norms + input * Rows + row, sum, single);
+        }
+    }
+}
+
+template<int Rows, bool HasBias>
+__simd_vf__ inline void ActivateGateVF(
+    __ubuf__ float* gate, __ubuf__ float* bias, float aexp, float bound) {
+    using namespace AscendC::Reg;
+    static constexpr ExpSpecificMode native = {
+        MaskMergeMode::ZEROING, ExpAlgo::PRECISION_1ULP_FTZ_TRUE};
+    uint32_t lanes = 64;
+    auto mask = UpdateMask<float>(lanes);
+    RegTensor<float> value, b, one;
+    Duplicate(one, 1.0f, mask);
+    for (int half = 0; half < 2; ++half) {
+        if constexpr (HasBias) LoadAlign(b, bias + half * 64);
+        for (int row = 0; row < Rows; ++row) {
+            auto dst = gate + row * 128 + half * 64;
+            LoadAlign(value, dst);
+            if constexpr (HasBias) Add(value, value, b, mask);
+            Muls(value, value, aexp, mask);
+            Exp<float, &native>(value, value, mask);
+            Adds(value, value, 1.0f, mask);
+            Div(value, one, value, mask);
+            Muls(value, value, bound, mask);
+            StoreAlign(dst, value, mask);
+        }
+    }
+}
+
+template<int Rows, bool NormalCenteredExp>
+__simd_vf__ inline void PrepareRowsVF(
+    __ubuf__ bfloat16_t* q, __ubuf__ bfloat16_t* k, __ubuf__ bfloat16_t* v,
+    __ubuf__ float* norms, __ubuf__ float* gate, __ubuf__ float* last,
+    __ubuf__ float* ref, __ubuf__ float* beta, __ubuf__ float* normalizedK,
+    __ubuf__ bfloat16_t* qg, __ubuf__ bfloat16_t* rk,
+    __ubuf__ bfloat16_t* rv, __ubuf__ bfloat16_t* kg,
+    __ubuf__ bfloat16_t* a, __ubuf__ bfloat16_t* kb, __ubuf__ bfloat16_t* b) {
+    using namespace AscendC::Reg;
+    static constexpr CastTrait up = {RegLayout::ZERO, SatMode::SAT,
+        MaskMergeMode::ZEROING, RoundMode::CAST_NONE};
+    static constexpr CastTrait down = {RegLayout::ZERO, SatMode::SAT,
+        MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    static constexpr ExpSpecificMode float_normal = {
+        MaskMergeMode::ZEROING, ExpAlgo::PRECISION_1ULP_FTZ_TRUE};
+    uint32_t lanes = 64, packed = 64;
+    auto mask = UpdateMask<float>(lanes);
+    auto packedMask = UpdateMask<bfloat16_t>(packed);
+    RegTensor<float> qr, kr, vr, gr, lr, rr, br, e, t, z, nq, nk;
+    RegTensor<bfloat16_t> bf;
+    for (int half = 0; half < 2; ++half) {
+        LoadAlign(lr, last + half * 64);
+        LoadAlign(rr, ref + half * 64);
+        for (int row = 0; row < Rows; ++row) {
+            int off = row * 128 + half * 64;
+            int nz = half * 64 * Rows + row * 16;
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(nq, norms + row);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(nk, norms + Rows + row);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(bf, q + off);
+            Cast<float, bfloat16_t, up>(qr, bf, mask);
+            Mul(qr, qr, nq, mask);
+            Cast<bfloat16_t, float, down>(bf, qr, mask);
+            Cast<float, bfloat16_t, up>(qr, bf, mask);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(bf, k + off);
+            Cast<float, bfloat16_t, up>(kr, bf, mask);
+            Mul(kr, kr, nk, mask);
+            Cast<bfloat16_t, float, down>(bf, kr, mask);
+            Cast<float, bfloat16_t, up>(kr, bf, mask);
+            StoreAlign(normalizedK + off, kr, mask);
+            LoadAlign(gr, gate + off);
+            LoadAlign<float, LoadDist::DIST_BRC_B32>(br, beta + row * 8);
+            Muls(e, gr, 0.6931471805599453f, mask); Exp(e, e, mask);
+            Mul(t, qr, e, mask); StoreRounded(qg + off, t, mask);
+            Mul(t, kr, e, mask); Mul(t, t, br, mask); StoreRounded(rk + off, t, mask);
+            LoadAlign<bfloat16_t, LoadDist::DIST_UNPACK_B16>(bf, v + off);
+            Cast<float, bfloat16_t, up>(vr, bf, mask);
+            Mul(t, vr, br, mask); StoreRounded(rv + off, t, mask);
+            Sub(t, lr, gr, mask); Muls(t, t, 0.6931471805599453f, mask);
+            Exp(t, t, mask); Mul(t, t, kr, mask); StoreRounded(kg + off, t, mask);
+            Sub(z, gr, rr, mask);
+            Muls(e, z, 0.6931471805599453f, mask);
+            if constexpr (NormalCenteredExp) Exp<float, &float_normal>(e, e, mask);
+            else Exp(e, e, mask);
+            Mul(t, qr, e, mask); StoreGramOperand<Rows, true>(a + nz, t, mask, packedMask);
+            Mul(t, kr, e, mask); Mul(t, t, br, mask);
+            StoreGramOperand<Rows, true>(kb + nz, t, mask, packedMask);
+            Muls(e, z, -0.6931471805599453f, mask);
+            if constexpr (NormalCenteredExp) Exp<float, &float_normal>(e, e, mask);
+            else Exp(e, e, mask);
+            Mul(t, kr, e, mask); StoreGramOperand<Rows, true>(b + nz, t, mask, packedMask);
+        }
+    }
+}
+#endif
+
+template<int Rows, bool Nz = false>
 __simd_vf__ inline void GramRowsVF(
     __ubuf__ float* q, __ubuf__ float* k, __ubuf__ float* gate,
     __ubuf__ float* reference, __ubuf__ float* beta,
     __ubuf__ bfloat16_t* a, __ubuf__ bfloat16_t* kb,
     __ubuf__ bfloat16_t* b) {
     using namespace AscendC::Reg;
-    uint32_t lanes = 64;
+    uint32_t lanes = 64, packedLanes = 64;
     auto mask = UpdateMask<float>(lanes);
+    auto packedMask = UpdateMask<bfloat16_t>(packedLanes);
     RegTensor<float> qr, kr, gr, ref, br, z, e, t;
     for (uint16_t half = 0; half < 2; ++half) {
         LoadAlign(ref, reference + half * 64);
         for (uint16_t row = 0; row < Rows; ++row) {
             uint32_t off = row * 128 + half * 64;
+            uint32_t dst = Nz ? half * 64 * Rows + row * 16 : off;
             LoadAlign(qr, q + off); LoadAlign(kr, k + off); LoadAlign(gr, gate + off);
             LoadAlign<float, LoadDist::DIST_BRC_B32>(br, beta + row * 8);
             Sub(z, gr, ref, mask);
             Muls(e, z, 0.6931471805599453f, mask); Exp(e, e, mask);
-            Mul(t, qr, e, mask); StoreRounded(a + off, t, mask);
-            Mul(t, kr, e, mask); Mul(t, t, br, mask); StoreRounded(kb + off, t, mask);
+            Mul(t, qr, e, mask); StoreGramOperand<Rows, Nz>(a + dst, t, mask, packedMask);
+            Mul(t, kr, e, mask); Mul(t, t, br, mask);
+            StoreGramOperand<Rows, Nz>(kb + dst, t, mask, packedMask);
             Muls(e, z, -0.6931471805599453f, mask); Exp(e, e, mask);
-            Mul(t, kr, e, mask); StoreRounded(b + off, t, mask);
+            Mul(t, kr, e, mask); StoreGramOperand<Rows, Nz>(b + dst, t, mask, packedMask);
         }
     }
 }
@@ -199,57 +339,17 @@ template<int Rows> struct PreGramCvLayout {
     }
 };
 
-// The vector producer prepares u+1 while Cube consumes u. Two independent
-// L1 slots are required; DONE for u is consumed before READY for u+1.
-template<int Rows>
-__aicore__ inline void PreGramCv(int unroll) {
-    using namespace AscendC;
-    using L = PreGramCvLayout<Rows>;
-    constexpr int Depth = 128, Band = L::Band;
-    LocalTensor<bfloat16_t> a2(TPosition::A2, 0, Rows * Depth);
-    LocalTensor<bfloat16_t> k2(TPosition::A2, Rows * Depth * 2, Rows * Depth);
-    LocalTensor<bfloat16_t> b2(TPosition::B2, 0, Rows * Depth);
-    LocalTensor<float> co(TPosition::CO1, 0, Rows * Rows);
-    LocalTensor<float> cl(TPosition::CO1, Rows * Rows * 4, Rows * Rows);
-    LocalTensor<float> rq(TPosition::VECCALC, L::RxQ, Rows * Rows);
-    LocalTensor<float> rl(TPosition::VECCALC, L::RxL, Rows * Rows);
-    for (int u = 0; u < unroll; ++u) {
-        CrossCoreWaitFlag(8);
-        for (int iv = 0; iv < 2; ++iv) {
-            const int base = L::Base(u & 1, iv);
-            LocalTensor<bfloat16_t> a1(TPosition::A1, base + L::A, Rows * Depth);
-            LocalTensor<bfloat16_t> k1(TPosition::A1, base + L::K, Rows * Depth);
-            LocalTensor<bfloat16_t> b1(TPosition::B1, base + L::B, Rows * Depth);
-            LocalTensor<bfloat16_t> x1(TPosition::B1, base + L::X, Band * Depth);
-            PipeBarrier<PIPE_ALL>();
-            LoadNz<Rows, Depth>(a2, a1); LoadNz<Rows, Depth>(k2, k1); LoadNz<Rows, Depth>(b2, b1);
-            PipeBarrier<PIPE_ALL>();
-            Mmad(co, a2, b2, MmadParams(Rows, Rows, Depth, 0, false, true));
-            Mmad(cl, k2, b2, MmadParams(Rows, Rows, Depth, 0, false, true));
-            PipeBarrier<PIPE_ALL>();
-            L0cToUb<Rows, Rows>(rq, co, iv); L0cToUb<Rows, Rows>(rl, cl, iv);
-            PipeBarrier<PIPE_ALL>();
-            if constexpr (Rows > 32) {
-                // Select lower rows from full NZ; preserve source row stride
-                // while compacting them into the 32-row L0 matrices.
-                LoadData2DParamsV2 slice{};
-                slice.mStep = Band / 16; slice.kStep = Depth / 16;
-                slice.srcStride = Rows / 16; slice.dstStride = Band / 16;
-                LoadData(a2, a1[Band * 16], slice);
-                LoadData(k2, k1[Band * 16], slice);
-                LoadNz<Band, Depth>(b2, x1);
-                PipeBarrier<PIPE_ALL>();
-                Mmad(co, a2, b2, MmadParams(Band, Band, Depth, 0, false, true));
-                Mmad(cl, k2, b2, MmadParams(Band, Band, Depth, 0, false, true));
-                PipeBarrier<PIPE_ALL>();
-                L0cToUb<Band, Band, Band, Rows>(rq[Band * Rows], co, iv);
-                L0cToUb<Band, Band, Band, Rows>(rl[Band * Rows], cl, iv);
-                PipeBarrier<PIPE_ALL>();
-            }
-        }
-        CrossCoreSetFlag<2, PIPE_FIX>(9);
-    }
-}
+#ifdef KDA_950_PRE_SOLVE
+constexpr int PrepareBatch = KDA_PRE_SOLVE_BATCH;
+constexpr int PrepareInverseTile = 64 * 64 + 32 * 32;
+constexpr int PrepareInverseBase = 2 * PreGramCvLayout<64>::PerSlot;
+constexpr int PrepareInverseBank = 2 * PrepareBatch * PrepareInverseTile * 2;
+constexpr int PrepareScratch = PrepareInverseBase + 2 * PrepareInverseBank;
+constexpr uint16_t PrepareInverseReady = 10;
+static_assert(PrepareScratch + KDA_WU_NCHUNK * (32 * 32 + 64 * 128) * 2 <= 512 * 1024,
+              "Prepare and W/U L1 workspace");
+#endif
+
 #endif
 }
 

@@ -1,5 +1,5 @@
 """Immutable runtime identity for native kernel selection and measurements."""
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from functools import lru_cache
 
 
@@ -18,7 +18,7 @@ class DeviceCaps:
         return self.soc.startswith("Ascend950")
 
     def report(self) -> dict:
-        return asdict(self)
+        return vars(self).copy()
 
 
 @lru_cache(maxsize=None)
