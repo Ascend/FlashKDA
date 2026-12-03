@@ -485,7 +485,10 @@ def test_native_varlen_direct_buffers(monkeypatch, heads, state_dtype, unroll, h
     if head_map != "auto":
         assert profile["persistent_head_map"] == head_map
     assert profile["sequence_groups"] == 1
-    assert profile["launch_counts"]["kda_pre_gram_mix"] == 1
+    if profile["compile"]["KDA_950_PRE_SOLVE"]:
+        assert profile["launch_counts"] == {"kda_prepare_mix": 1, "kda_k2_persistent_loop": 1}
+    else:
+        assert profile["launch_counts"]["kda_pre_gram_mix"] == 1
     assert profile["launch_counts"]["kda_k2_persistent_loop"] == 1
     assert profile["padded_tokens"] == sum(
         (n + ascendc.CHUNK - 1) // ascendc.CHUNK * ascendc.CHUNK for n in lengths)
@@ -615,22 +618,27 @@ def test_native_bf16_gate_matches_fp32(batch, steps, heads, state_dtype):
     assert torch.equal(results[0][1], results[1][1])
 
 
-@pytest.mark.parametrize("steps", [64, 129])
+@pytest.mark.parametrize("steps,split", [(64, None), (129, None), (128, 64), (129, 64)],
+                         ids=["fixed-aligned", "fixed-tail", "packed-aligned", "packed-tail"])
 @pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
-def test_native_graph_replay_changed_inputs(steps, state_dtype):
+def test_native_graph_replay_changed_inputs(steps, split, state_dtype, monkeypatch):
     from flash_kda_npu import capture_fwd
+
+    monkeypatch.setenv("KDA_AUTO_GRAPH", "0")
     q, k, v, g, beta, a_log, bias = make_inputs(1, steps, 4, "npu")
-    initial = make_state(1, 4, 128, state_dtype, "npu")
+    cu = None if split is None else torch.tensor([0, split, steps], dtype=torch.int64, device=q.device)
+    initial = make_state(1 if cu is None else 2, 4, 128, state_dtype, "npu")
     final = torch.empty_like(initial)
     out = torch.empty_like(q)
     args = (q, k, v, g, beta, 128 ** -0.5, out, a_log, bias, -5.0)
-    captured = capture_fwd(*args, initial_state=initial, final_state=final)
+    kwargs = dict(initial_state=initial, final_state=final, cu_seqlens=cu)
+    captured = capture_fwd(*args, **kwargs)
     for _ in range(2):
         q.mul_(0.75)
         g.add_(0.25)
         beta.add_(0.125)
         initial.mul_(0.5)
-        flash_kda.fwd(*args, initial_state=initial, final_state=final)
+        flash_kda.fwd(*args, **kwargs)
         torch.npu.synchronize()
         expected, state = out.clone(), final.clone()
         out.fill_(float("nan")); final.fill_(float("nan"))

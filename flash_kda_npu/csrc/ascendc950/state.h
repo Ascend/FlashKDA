@@ -34,6 +34,28 @@ __simd_vf__ inline void ResidualNzVF(__ubuf__ float* u, __ubuf__ float* d1,
 }
 #endif
 
+template<int Rows>
+__simd_vf__ inline void RoundOutputVF(__ubuf__ float* state_product,
+                                    __ubuf__ float* chunk_product,
+                                    __ubuf__ bfloat16_t* output, float scale) {
+    using namespace AscendC::Reg;
+    static constexpr CastTrait round = {RegLayout::ZERO, SatMode::SAT,
+        MaskMergeMode::ZEROING, RoundMode::CAST_RINT};
+    uint32_t lanes = 64;
+    auto mask = UpdateMask<float>(lanes);
+    RegTensor<float> from_state, from_chunk;
+    RegTensor<bfloat16_t> rounded;
+    for (int row = 0; row < Rows; ++row) {
+        const int offset = row * 64;
+        LoadAlign(from_state, state_product + offset);
+        LoadAlign(from_chunk, chunk_product + offset);
+        Muls(from_state, from_state, scale, mask);
+        Add(from_state, from_chunk, from_state, mask);
+        Cast<bfloat16_t, float, round>(rounded, from_state, mask);
+        StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(output + offset, rounded, mask);
+    }
+}
+
 // Separate intrinsic Mul and Add preserve the existing two FP32 operations.
 // Decay is reused in registers across all value rows. No BF16 rounding moves.
 __simd_vf__ inline void UpdateStateVF(__ubuf__ float* state, __ubuf__ float* decay,

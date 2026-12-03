@@ -40,9 +40,12 @@ ROW_VF_950 = os.environ.get("KDA_950_ROW_VF", "1" if CHUNK == 64 else "0") == "1
 # CV saves workspace but did not improve the measured Vector-bound stage.
 RESIDUAL_VF_950 = os.environ.get("KDA_950_RESIDUAL_VF", "0") == "1"
 STATE_PACK_VF_950 = os.environ.get("KDA_950_STATE_PACK_VF", "0") == "1"
-SOLVE_L1_950 = CHUNK == 64 and os.environ.get("KDA_950_SOLVE_L1", "0") == "1"
-SOLVE_OFFSETS_950 = os.environ.get("KDA_950_SOLVE_OFFSETS", "0") == "1"
-PRE_CV_950 = os.environ.get("KDA_950_PRE_CV", "0") == "1"
+K2_PREFETCH_950 = CHUNK == 64 and os.environ.get("KDA_950_K2_PREFETCH", "0") == "1"
+SOLVE_L1_950 = CHUNK == 64 and os.environ.get("KDA_950_SOLVE_L1", "1") == "1"
+SOLVE_OFFSETS_950 = os.environ.get("KDA_950_SOLVE_OFFSETS", "1") == "1"
+MIXED_SOLVE_950 = os.environ.get("KDA_950_MIXED_SOLVE", "0") == "1"
+PRE_SOLVE_950 = os.environ.get("KDA_950_PRE_SOLVE", "0") == "1"
+PRE_CV_950 = os.environ.get("KDA_950_PRE_CV", "1" if CHUNK == 64 and ROW_VF_950 else "0") == "1"
 # Cap resident heads so FP32 states and aliased staging fit in the 192 KiB UB.
 # Keep the cap consistent with the compiled kernel to prevent buffer overruns.
 PERSIST_MAXH = max(1, min(4 if CHUNK <= 64 else 2,
@@ -67,6 +70,14 @@ _LAUNCH_BLOCKS: dict[str, int] = {}
 
 def _use_solve_l1() -> bool:
     return SOLVE_L1_950 and SOLVE_FUSE and current_caps().is_950
+
+
+def _use_mixed_solve() -> bool:
+    return MIXED_SOLVE_950 and _use_solve_l1()
+
+
+def _use_pre_solve() -> bool:
+    return PRE_SOLVE_950 and _use_solve_l1() and PRE_CV_950 and ROW_VF_950 and SOLVE_VF_950
 
 
 def _wu_nchunk() -> int:
@@ -129,6 +140,9 @@ def _aiv_core_count(device) -> int:
 
 def _solve_padded_chunks(c: int) -> int:
     """Round chunk/head work items to whole wide/assembly/Cube launch groups."""
+    if _use_mixed_solve():
+        group = 2 * SOLVE_WIDE_NCH
+        return (c + group - 1) // group * group
     unit = math.lcm(SOLVE_WIDE_NCH, ASM_NCHUNK, _wu_nchunk())
     return (c + unit - 1) // unit * unit
 
@@ -489,9 +503,12 @@ def compile_config() -> dict[str, int]:
         "KDA_950_ROW_VF": int(is_950 and ROW_VF_950),
         "KDA_950_RESIDUAL_VF": int(is_950 and DIRECT_CV_950 and RESIDUAL_VF_950),
         "KDA_950_STATE_PACK_VF": int(is_950 and DIRECT_CV_950 and STATE_PACK_VF_950),
+        "KDA_950_K2_PREFETCH": int(is_950 and DIRECT_CV_950 and K2_PREFETCH_950),
         "KDA_950_SOLVE_L1": int(_use_solve_l1()),
-        "KDA_950_SOLVE_OFFSETS": int(SOLVE_OFFSETS_950 and _use_solve_l1()),
+        "KDA_950_SOLVE_OFFSETS": int(SOLVE_OFFSETS_950 and _use_solve_l1() and not _use_mixed_solve()),
+        "KDA_950_MIXED_SOLVE": int(_use_mixed_solve()),
         "KDA_950_PRE_CV": int(is_950 and PRE_CV_950),
+        "KDA_950_PRE_SOLVE": int(_use_pre_solve()),
         "KDA_SOLVE_FUSE": int(SOLVE_FUSE),
         "nv": NV,
     }
@@ -502,12 +519,16 @@ def _rtc_source(rel: str, name: str) -> str:
     # Use the same context-specific identity as workspace allocation and launch.
     # Both A3 and 950 sources ship together; select only after device initialization.
     is_950 = current_caps().is_950
+    prep = name == "kda_prepare_mix"
     prefix = _defines()
+    if prep:
+        prefix += "#define KDA_950_PRE_SOLVE 1\n#define KDA_PRE_SOLVE_BATCH 4\n"
+        prefix += "#define KDA_950_WIDE_SOLVE 1\n#define KDA_950_SOLVE_L1 1\n"
     if is_950:
         prefix += "#define KDA_ARCH_950 1\n"
-        if ROW_VF_950 and name == "kda_pre_gram_mix":
+        if ROW_VF_950 and name in ("kda_pre_gram_mix", "kda_prepare_mix"):
             prefix += "#define KDA_950_ROW_VF 1\n"
-        if PREFIX_VF_950 and name == "kda_pre_gram_mix":
+        if PREFIX_VF_950 and name in ("kda_pre_gram_mix", "kda_prepare_mix"):
             prefix += "#define KDA_950_PREFIX_VF 1\n"
         if DIRECT_CV_950 and name == "kda_k2_persistent_loop":
             prefix += "#define KDA_950_DIRECT_CV 1\n"
@@ -515,21 +536,30 @@ def _rtc_source(rel: str, name: str) -> str:
                 prefix += "#define KDA_950_RESIDUAL_VF 1\n"
             if STATE_PACK_VF_950:
                 prefix += "#define KDA_950_STATE_PACK_VF 1\n"
+            if K2_PREFETCH_950:
+                prefix += "#define KDA_950_K2_PREFETCH 1\n"
             rel = "flash_kda_npu/csrc/ascendc950/fwd_kernel2_cv.cpp"
         if SOLVE_VF_950:
             prefix += "#define KDA_950_SOLVE_VF 1\n"
-            if name == "kda_solve_wu_wide":
+            if name in ("kda_solve_wu_wide", "kda_solve_mixed"):
                 prefix += "#define KDA_950_WIDE_SOLVE 1\n"
-        if PRE_CV_950 and name == "kda_pre_gram_mix":
+        if PRE_CV_950 and name in ("kda_pre_gram_mix", "kda_prepare_mix"):
             prefix += "#define KDA_950_PRE_CV 1\n"
             rel = "flash_kda_npu/csrc/ascendc950/fwd_kernel1_pre_gram_cv.cpp"
-        if _use_solve_l1() and name == "kda_solve_fused":
+        if _use_solve_l1() and name in ("kda_solve_fused", "kda_solve_mixed"):
             prefix += "#define KDA_950_SOLVE_L1 1\n"
         for header in ("common.h", "pre_gram.h", "solve.h"):
             prefix += (PACKAGE_ROOT / "csrc/ascendc950" / header).read_text(encoding="utf-8-sig") + "\n"
         if DIRECT_CV_950 and name == "kda_k2_persistent_loop":
             prefix += (PACKAGE_ROOT / "csrc/ascendc950/state.h").read_text(encoding="utf-8-sig") + "\n"
-    if is_950 and _use_solve_l1() and name == "kda_solve_fused":
+    if prep:
+        prefix += (PACKAGE_ROOT / "csrc/ascendc950/fwd_kernel1_solve_l1.cpp").read_text(encoding="utf-8-sig") + "\n"
+        source = (ROOT / rel).read_text(encoding="utf-8-sig")
+    elif name == "kda_solve_mixed":
+        prefix += "#define KDA_950_MIXED_SOLVE 1\n"
+        prefix += (PACKAGE_ROOT / "csrc/ascendc/fwd_kernel1_solve_wide.cpp").read_text(encoding="utf-8-sig") + "\n"
+        source = (ROOT / rel).read_text(encoding="utf-8-sig")
+    elif is_950 and _use_solve_l1() and name == "kda_solve_fused":
         source = (PACKAGE_ROOT / "csrc/ascendc950/fwd_kernel1_solve_l1.cpp").read_text(encoding="utf-8-sig")
     elif name == "kda_solve_fused":
         prefix += ("#define KDA_SOLVE_FUSED 1\n#undef KDA_ASM_NCHUNK\n"
@@ -567,6 +597,10 @@ def _compile_all() -> None:
         return
     for rel, name, sizes in _SOURCES:
         _rtc(rel, name, sizes)
+    if _use_pre_solve():
+        _rtc("flash_kda_npu/csrc/ascendc950/fwd_kernel1_pre_gram_cv.cpp", "kda_prepare_mix", [8] * 20 + [4] * 10)
+    if _use_mixed_solve():
+        _rtc("flash_kda_npu/csrc/ascendc950/fwd_kernel1_solve_l1.cpp", "kda_solve_mixed", [8] * 6 + [4] * 3)
     _COMPILED.add(key)
 
 
@@ -599,8 +633,8 @@ def _check_inputs(q, k, v, g, beta, A_log, bias, initial_state, state_sequences=
         raise ValueError("support is B,H,T > 0, D=128")
     if g.shape != q.shape or g.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("g must be BF16 or FP32 [B,T,H,128]")
-    if beta.shape != (b, t, h) or beta.dtype != torch.float32:
-        raise ValueError("beta must be FP32 [B,T,H]")
+    if beta.shape != (b, t, h) or beta.dtype not in (torch.float32, torch.bfloat16):
+        raise ValueError("beta must be BF16 or FP32 [B,T,H]")
     if A_log.shape != (h,) or A_log.dtype != torch.float32:
         raise ValueError("A_log must be FP32 [H]")
     if bias is not None and (bias.shape != (h, D) or bias.dtype != torch.float32):
@@ -658,11 +692,13 @@ def kda_fwd_ascendc(
     final_state: torch.Tensor | None = None,
     valid_lengths: torch.Tensor | None = None,
     sequence_offsets: tuple[int, ...] | None = None,
+    _public_inputs_validated: bool = False,
+    _capture_metadata: dict | None = None,
 ):
     """Run native AscendC KDA with the configured chunk size.
 
     ``q/k/v`` are BF16 ``[B, T, H, 128]``, ``g`` is BF16/FP32 ``[B, T, H, 128]``,
-    ``beta`` and ``A_log``/``bias`` are FP32; returns ``(out, final_state)``.
+    ``beta`` is BF16/FP32 and ``A_log``/``bias`` are FP32. Returns ``(out, final_state)``.
     Any positive fixed sequence length is supported, including partial chunks.
     ``valid_lengths`` is internal packing metadata: counts in [0, T], with
     zero Q/K/V beyond each count. ``sequence_offsets`` selects direct packed
@@ -701,25 +737,29 @@ def kda_fwd_ascendc(
                 or q.shape[0] != 1 or valid_lengths is not None):
             raise ValueError("invalid packed sequence offsets")
         state_sequences = len(sequence_offsets) - 1
-    batch, steps, heads = _check_inputs(
-        q, k, v, g, beta, A_log, bias, initial_state, state_sequences)
+    if _public_inputs_validated:
+        batch, steps, heads, _ = q.shape
+    else:
+        batch, steps, heads = _check_inputs(
+            q, k, v, g, beta, A_log, bias, initial_state, state_sequences)
     sequences = batch if state_sequences is None else state_sequences
-    if valid_lengths is not None and (
-            valid_lengths.shape != (batch,) or valid_lengths.dtype != torch.int32
-            or valid_lengths.device != q.device or not valid_lengths.is_contiguous()):
-        raise ValueError("valid_lengths must be contiguous INT32 [B] on q's NPU device")
-    if out is not None and (
-            out.shape != q.shape or out.dtype != torch.bfloat16
-            or out.device != q.device or not out.is_contiguous()):
-        raise ValueError("out must be contiguous BF16 with q/k/v's shape")
-    if final_state is not None:
-        if not output_final_state:
-            raise ValueError("final_state requires output_final_state=True")
-        if (final_state.shape != (sequences, heads, D, D)
-                or final_state.dtype not in (torch.float32, torch.bfloat16)
-                or final_state.device != q.device or not final_state.is_contiguous()):
-            raise ValueError(
-                "final_state must be contiguous FP32 or BF16 [B,H,128,128]")
+    if not _public_inputs_validated:
+        if valid_lengths is not None and (
+                valid_lengths.shape != (batch,) or valid_lengths.dtype != torch.int32
+                or valid_lengths.device != q.device or not valid_lengths.is_contiguous()):
+            raise ValueError("valid_lengths must be contiguous INT32 [B] on q's NPU device")
+        if out is not None and (
+                out.shape != q.shape or out.dtype != torch.bfloat16
+                or out.device != q.device or not out.is_contiguous()):
+            raise ValueError("out must be contiguous BF16 with q/k/v's shape")
+        if final_state is not None:
+            if not output_final_state:
+                raise ValueError("final_state requires output_final_state=True")
+            if (final_state.shape != (sequences, heads, D, D)
+                    or final_state.dtype not in (torch.float32, torch.bfloat16)
+                    or final_state.device != q.device or not final_state.is_contiguous()):
+                raise ValueError(
+                    "final_state must be contiguous FP32 or BF16 [B,H,128,128]")
     if scale is None:
         scale = D ** -0.5
     max_chunks = (steps + CHUNK - 1) // CHUNK
@@ -742,7 +782,9 @@ def kda_fwd_ascendc(
         sequence_chunks = tuple(record[3] for record in records[:-1])
 
     sequence_heads = sequences * heads
+    caps = current_caps()
     aic_cores = _aic_core_count(q.device)
+    direct_cv = caps.is_950 and DIRECT_CV_950
     persistent_blocks = _persistent_fixed_blocks(sequence_heads, aic_cores)
     if sequence_chunks is not None:
         persistent_blocks = _persistent_varlen_blocks(
@@ -760,25 +802,38 @@ def kda_fwd_ascendc(
         mode = os.environ.get("KDA_PERSIST_HEAD_MAP", "auto")
         if mode not in ("auto", "stride", "grouped"):
             raise ValueError("KDA_PERSIST_HEAD_MAP must be auto, stride or grouped")
+        if mode == "auto" and direct_cv and CHUNK == 64:
+            mode = "stride"
         if mode != "stride":
             persistent_blocks, mapping_rows = _persistent_grouped_plan(
                 sequence_chunks, heads, aic_cores, PERSIST_MAXH,
                 persistent_blocks, override, mode == "grouped")
-        sequence_meta = torch.tensor(records + list(mapping_rows), dtype=torch.int64, device=q.device)
+        if _capture_metadata is None:
+            sequence_meta = torch.tensor(records + list(mapping_rows), dtype=torch.int64, device=q.device)
+        else:
+            key = (tuple(records), mapping_rows)
+            sequence_meta = _capture_metadata.get(key)
+            if sequence_meta is None:
+                sequence_meta = torch.tensor(records + list(mapping_rows), dtype=torch.int64, device=q.device)
+                _capture_metadata[key] = sequence_meta
         if mapping_rows:
             head_map = sequence_meta[sequences + 1:]
     chunk_heads = total_chunks * heads
     state_tiles = sequence_heads * NV
-    q, k, v, g, beta, A_log = [x.contiguous() for x in (q, k, v, g, beta, A_log)]
-    if bias is not None:
-        bias = bias.contiguous()
-    if initial_state is not None:
-        initial_state = initial_state.contiguous()
+    if not _public_inputs_validated:
+        q, k, v, g, beta, A_log = [x.contiguous() for x in (q, k, v, g, beta, A_log)]
+        if bias is not None:
+            bias = bias.contiguous()
+        if initial_state is not None:
+            initial_state = initial_state.contiguous()
     # Read strided inputs directly to avoid full-size packing copies; the
     # kernel uses byte-strided DataCopyPad for the supported GM gather.
     qk_row_bytes = heads * D * 2 - D * 2
     g_row_bytes = (heads - 1) * D * g.element_size()
-    if sequence_meta is not None:
+    pre_solve = _use_pre_solve()
+    if not pre_solve or sequence_meta is not None:
+        beta = beta.float()
+    if sequence_meta is not None or (pre_solve and beta.dtype == torch.bfloat16):
         beta_pack = beta
     elif steps % CHUNK == 0:
         beta_pack = (beta.view(batch, max_chunks, CHUNK, heads)
@@ -794,58 +849,77 @@ def kda_fwd_ascendc(
     _compile_all()
 
     decay = torch.empty((chunk_heads, D), dtype=torch.float32, device=q.device)
-    rk = torch.empty((chunk_heads, CHUNK, D), dtype=torch.bfloat16, device=q.device)
-    rv = torch.empty_like(rk)
-    qg = torch.empty_like(rk)
-    kg = torch.empty_like(rk)
-    pre_cv = current_caps().is_950 and PRE_CV_950
+    if pre_solve:
+        operands = torch.empty((5, chunk_heads, CHUNK, D), dtype=torch.bfloat16, device=q.device)
+        rk, rv, qg, kg, W = operands.unbind()
+    else:
+        rk = torch.empty((chunk_heads, CHUNK, D), dtype=torch.bfloat16, device=q.device)
+        rv = torch.empty_like(rk)
+        qg = torch.empty_like(rk)
+        kg = torch.empty_like(rk)
+    pre_cv = caps.is_950 and PRE_CV_950
     aqk32 = None if pre_cv else torch.empty((chunk_heads, CHUNK, CHUNK), dtype=torch.float32, device=q.device)
     aqk16 = torch.empty((chunk_heads, CHUNK, CHUNK), dtype=torch.bfloat16, device=q.device)
     # Pad L with zeros so extra solve tiles become identity without a tail kernel.
-    solve_chunk_heads = _solve_padded_chunks(chunk_heads)
-    L = torch.empty((solve_chunk_heads, CHUNK, CHUNK), dtype=torch.float32, device=q.device)
+    solve_chunk_heads = chunk_heads if pre_solve else _solve_padded_chunks(chunk_heads)
+    L = None if pre_solve else torch.empty((solve_chunk_heads, CHUNK, CHUNK), dtype=torch.float32, device=q.device)
+    if not pre_solve:
+        W = torch.empty((solve_chunk_heads, CHUNK, D), dtype=torch.bfloat16, device=q.device)
+    U = torch.empty(W.shape, dtype=torch.float32, device=q.device)
     if solve_chunk_heads != chunk_heads:
         L[chunk_heads:].zero_()
     mask_s, mask_l = _tri_masks(q.device)
-    pre_unroll = (int(os.environ.get("KDA_PRE_UNROLL", "0"))
-                  or _pre_gram_unroll(chunk_heads, _aic_core_count(q.device)))
+    pre_unroll = int(os.environ.get("KDA_PRE_UNROLL", "0"))
+    if not pre_unroll:
+        if pre_solve and chunk_heads >= 2 * aic_cores:
+            # Keep each physical Cube assigned to one block. The fused
+            # kernel bounds its last block by the number of real chunks.
+            pre_unroll = -(-chunk_heads // (2 * aic_cores))
+        else:
+            pre_unroll = _pre_gram_unroll(chunk_heads, aic_cores)
     mark("pre_gram_start")
     gram_ops = None if pre_cv else torch.empty((3, chunk_heads, CHUNK, D), dtype=torch.bfloat16, device=q.device)
     # Recenter cross-band keys so both Gram operands share a reference
     # without exceeding the exponential range.
     gram_x = None if pre_cv else torch.empty((chunk_heads, max(1, CHUNK // 2), D), dtype=torch.bfloat16,
                                             device=q.device)
-    pre_args = _pack_ptrs([
-        q, k, v, g, beta_pack, A_log, bias,
-        decay, rk, rv, qg, kg,
-        *([None, None, None] if pre_cv else [gram_ops[0], gram_ops[1], gram_ops[2]]), gram_x,
-        aqk32, aqk16, L, mask_s, mask_l,
-        valid_lengths, sequence_meta,
-    ])
+    pre_tensors = [q, k, v, g, beta_pack, A_log, bias, decay, rk, rv, qg, kg]
+    if pre_solve:
+        pre_tensors += [aqk16, mask_s, mask_l, valid_lengths, sequence_meta, _tri_eye(q.device, 32), W, U]
+    else:
+        pre_tensors += [*([None, None, None] if pre_cv else list(gram_ops)), gram_x,
+                        aqk32, aqk16, L, mask_s, mask_l, valid_lengths, sequence_meta]
+    pre_args = _pack_ptrs(pre_tensors)
     pre_args += [
         _pack_int32(sequences), _pack_int32(steps), _pack_int32(heads),
         _pack_float32(lower_bound), _pack_float32(scale), _pack_int32(pre_unroll),
         _pack_int32(qk_row_bytes), _pack_int32(g_row_bytes),
         _pack_int32(g.dtype == torch.bfloat16),
     ]
-    _launch("kda_pre_gram_mix", (chunk_heads + 2 * pre_unroll - 1) // (2 * pre_unroll),
+    if pre_solve:
+        pre_args.append(_pack_int32(beta.dtype == torch.bfloat16))
+    _launch("kda_prepare_mix" if pre_solve else "kda_pre_gram_mix", (chunk_heads + 2 * pre_unroll - 1) // (2 * pre_unroll),
             pre_args, stream)
-    finish("pre_gram_ms", "pre_gram_start")
+    finish("prepare_ms" if pre_solve else "pre_gram_ms", "pre_gram_start")
 
-    a16 = torch.empty((solve_chunk_heads, CHUNK, CHUNK), dtype=torch.bfloat16, device=q.device)
-    W = torch.empty((solve_chunk_heads, CHUNK, D), dtype=torch.bfloat16, device=q.device)
-    # U is consumed by vector subtraction, so retain its FP32 Cube sum.
-    U = torch.empty(W.shape, dtype=torch.float32, device=q.device)
-    mark("solve_start")
-    if SOLVE_WIDE_SUBB > 1:
+    if not pre_solve:
+        mark("solve_start")
+    if not pre_solve and _use_mixed_solve():
+        eye = _tri_eye(q.device, CHUNK // SOLVE_WIDE_SUBB)
+        blocks = min(aic_cores, solve_chunk_heads // (2 * SOLVE_WIDE_NCH))
+        args = _pack_ptrs([L, eye, rk, rv, W, U])
+        args += [_pack_int32(n) for n in (solve_chunk_heads, chunk_heads, blocks)]
+        _launch("kda_solve_mixed", blocks, args, stream)
+    elif not pre_solve and SOLVE_WIDE_SUBB > 1:
         sub = CHUNK // SOLVE_WIDE_SUBB
-        bf16 = torch.bfloat16
-        lneg = torch.empty((solve_chunk_heads, sub * sub), dtype=bf16, device=q.device)
+        a16 = torch.empty((solve_chunk_heads, CHUNK, CHUNK), dtype=torch.bfloat16, device=q.device)
+        lneg = torch.empty((solve_chunk_heads, sub * sub), dtype=torch.bfloat16, device=q.device)
+        eye = _tri_eye(q.device, sub)
         _launch_solve_two_level(
             solve_chunk_heads, chunk_heads, SOLVE_WIDE_NCH, ASM_NCHUNK, _wu_nchunk(),
-            SOLVE_OVERLAP, L, _tri_eye(q.device, CHUNK // SOLVE_WIDE_SUBB),
-            a16, lneg, rk, rv, W, U, stream)
-    else:
+            SOLVE_OVERLAP, L, eye, a16, lneg, rk, rv, W, U, stream)
+    elif not pre_solve:
+        a16 = torch.empty((solve_chunk_heads, CHUNK, CHUNK), dtype=torch.bfloat16, device=q.device)
         # Retain the unused coupling argument so single-level builds share the same ABI.
         solve_args = _pack_ptrs([L, _tri_eye(q.device), a16, None])
         solve_args += [_pack_int32(chunk_heads)]
@@ -854,14 +928,14 @@ def kda_fwd_ascendc(
         # launches stay ordered on the stream.
         _launch("kda_solve_wu_cube_kernel", (chunk_heads + _wu_nchunk() - 1) // _wu_nchunk(),
                 _pack_ptrs([a16, rk, rv, W, U]) + [_pack_int32(chunk_heads)], stream)
-    finish("solve_ms", "solve_start")
+    if not pre_solve:
+        finish("solve_ms", "solve_start")
 
     # Keep FP32 state resident to avoid per-chunk state transfers and rounding.
     state_output = None
     if output_final_state:
         state_output = (final_state.view(state_tiles, BV, D) if final_state is not None
                         else torch.empty((state_tiles, BV, D), dtype=torch.float32, device=q.device))
-    direct_cv = current_caps().is_950 and DIRECT_CV_950
     # FP32 handoffs preserve cancellation accuracy. Flags guard slot reuse,
     # so each head needs one chunk's storage regardless of sequence length.
     if direct_cv:
@@ -900,7 +974,6 @@ def kda_fwd_ascendc(
                          sequence_count=sequences, packed_direct=sequence_meta is not None,
                          pre_unroll=pre_unroll, persistent_blocks=persistent_blocks,
                          persistent_head_map="grouped" if head_map is not None else "stride")
-    caps = current_caps()
     _LAST_PROFILE.update(device_caps=caps.report(),
                          backend=("ascendc950_cv" if DIRECT_CV_950 else "ascendc950_gm") if caps.is_950 else "ascendc",
                          variant=f"{('950_cv6' if DIRECT_CV_950 else '950_gm') if caps.is_950 else 'legacy'}"
@@ -909,9 +982,12 @@ def kda_fwd_ascendc(
                                  f"{'_rowvf' if caps.is_950 and ROW_VF_950 else ''}"
                                  f"{'_resvf' if caps.is_950 and DIRECT_CV_950 and RESIDUAL_VF_950 else ''}"
                                  f"{'_statepack' if caps.is_950 and DIRECT_CV_950 and STATE_PACK_VF_950 else ''}"
+                                 f"{'_prefetch' if caps.is_950 and DIRECT_CV_950 and K2_PREFETCH_950 else ''}"
                                  f"{'_solvel1' if caps.is_950 and SOLVE_L1_950 and SOLVE_FUSE else ''}"
-                                 f"{'_offsets' if caps.is_950 and SOLVE_L1_950 and SOLVE_FUSE and SOLVE_OFFSETS_950 else ''}"
+                                 f"{'_offsets' if SOLVE_OFFSETS_950 and _use_solve_l1() and not _use_mixed_solve() else ''}"
+                                 f"{'_mixedsolve' if _use_mixed_solve() else ''}"
                                  f"{'_precv' if caps.is_950 and PRE_CV_950 else ''}"
+                                 f"{'_preparesolve' if _use_pre_solve() else ''}"
                                  f"_m{CHUNK}_r{PERSIST_MAXH}_abi1")
     return out_public, final_state
 

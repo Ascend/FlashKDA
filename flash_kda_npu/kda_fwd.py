@@ -33,10 +33,12 @@ def _check_public_inputs(q, k, v, g, beta, out, A_log, dt_bias,
         tensors["final_state"] = final_state
     if cu_seqlens is not None:
         tensors["cu_seqlens"] = cu_seqlens
+    device = q.device
     for name, tensor in tensors.items():
-        if tensor.device.type != "npu":
+        tensor_device = tensor.device
+        if tensor_device.type != "npu":
             raise RuntimeError(f"{name} must be an NPU tensor")
-        if tensor.device != q.device:
+        if tensor_device != device:
             raise RuntimeError("all inputs must be on q's NPU device")
         if not tensor.is_contiguous():
             raise RuntimeError(f"{name} must be contiguous")
@@ -86,7 +88,7 @@ def _check_public_inputs(q, k, v, g, beta, out, A_log, dt_bias,
 
 def _sequence_offsets(cu_seqlens, steps):
     # Validate metadata before any kernel can partially modify caller buffers.
-    offsets = cu_seqlens.detach().cpu().tolist()
+    offsets = cu_seqlens.tolist()
     if offsets[0] != 0 or offsets[-1] != steps:
         raise RuntimeError("cu_seqlens must start at 0 and end at T")
     if any(a > b for a, b in zip(offsets, offsets[1:])):
@@ -95,23 +97,24 @@ def _sequence_offsets(cu_seqlens, steps):
 
 
 def _run_ascendc(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
-                 initial_state, final_state, cu_seqlens):
+                 initial_state, final_state, cu_seqlens, *, offsets=None, capture_metadata=None):
     """Execute validated inputs via fixed, aligned-packed, or general-packed paths."""
     from . import ascendc
 
-    # Convert gates in UB to avoid a full-size FP32 copy; beta and state
-    # must match the kernel's FP32 ABI.
+    # The native path selects beta storage on the input device.
+    # The recurrent kernel reads the initial state in FP32.
     if cu_seqlens is None:
         ascendc.kda_fwd_ascendc(
-            q, k, v, g, beta.float(), scale=float(scale),
+            q, k, v, g, beta, scale=float(scale),
             initial_state=None if initial_state is None else initial_state.float(),
             output_final_state=final_state is not None,
             A_log=A_log, bias=dt_bias, lower_bound=float(lower_bound),
-            out=out, final_state=final_state,
+            out=out, final_state=final_state, _public_inputs_validated=True,
         )
         return
 
-    offsets = tuple(_sequence_offsets(cu_seqlens, q.shape[1]))
+    if offsets is None:
+        offsets = tuple(_sequence_offsets(cu_seqlens, q.shape[1]))
     if q.shape[1] == 0:
         if final_state is not None:
             if initial_state is None:
@@ -124,21 +127,23 @@ def _run_ascendc(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound,
     if (uniform > 0 and uniform % ascendc.CHUNK == 0
             and all(b - a == uniform for a, b in zip(offsets, offsets[1:]))):
         # Treat equal aligned sequences as a batch to retain metadata-free
-        # indexing and the head-major beta fast path.
+        # indexing without building packed sequence metadata.
         shape = (len(offsets) - 1, uniform, *q.shape[2:])
         ascendc.kda_fwd_ascendc(
             q.view(shape), k.view(shape), v.view(shape), g.view(shape),
-            beta.view(shape[:3]).float(), scale=float(scale), out=out.view(shape),
+            beta.view(shape[:3]), scale=float(scale), out=out.view(shape),
             initial_state=None if initial_state is None else initial_state.float(),
             output_final_state=final_state is not None, final_state=final_state,
-            A_log=A_log, bias=dt_bias, lower_bound=float(lower_bound))
+            A_log=A_log, bias=dt_bias, lower_bound=float(lower_bound),
+            _public_inputs_validated=True)
         return
     ascendc.kda_fwd_ascendc(
-        q, k, v, g, beta.float(), scale=float(scale),
+        q, k, v, g, beta, scale=float(scale),
         initial_state=None if initial_state is None else initial_state.float(),
         output_final_state=final_state is not None,
         A_log=A_log, bias=dt_bias, lower_bound=float(lower_bound),
-        out=out, final_state=final_state, sequence_offsets=offsets)
+        out=out, final_state=final_state, sequence_offsets=offsets,
+        _public_inputs_validated=True, _capture_metadata=capture_metadata)
 
 
 def fwd(

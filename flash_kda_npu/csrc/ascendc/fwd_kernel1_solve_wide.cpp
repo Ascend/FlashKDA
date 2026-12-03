@@ -42,11 +42,23 @@ static_assert(STAGING_BYTES <= 256 * 1024, "950 wide solve staging exceeds per-A
 #endif
 // Keep L21 chunk-contiguous so its negated export needs no repacking.
 
-extern "C" __global__ __aicore__ void kda_solve_wu_wide(
-    GM_ADDR pL, GM_ADDR pEye, GM_ADDR pA16,
-    GM_ADDR pLneg, int32_t C) {
-    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-    const int32_t c0 = GetBlockIdx() * NCH;
+#ifdef KDA_950_MIXED_SOLVE
+namespace kda950 {
+constexpr int InverseTile = PC * PC + MM;
+constexpr int InverseBank = 2 * NCH * InverseTile;
+constexpr int InverseBytes = 2 * InverseBank * sizeof(bfloat16_t);
+static_assert(InverseBytes + KDA_WU_NCHUNK * (MM + PC * 128) * 2 <= 512 * 1024,
+              "Mixed solve L1 workspace");
+}
+#endif
+
+__aicore__ inline void SolveWide(
+    GM_ADDR pL, GM_ADDR pEye, int32_t C, int32_t c0,
+#ifdef KDA_950_MIXED_SOLVE
+    int32_t l1Slot) {
+#else
+    GM_ADDR pA16, GM_ADDR pLneg) {
+#endif
     if (c0 >= C) return;
     TPipe pipe;
     TEventID e2v = pipe.AllocEventID<HardEvent::MTE2_V>();
@@ -74,18 +86,24 @@ extern "C" __global__ __aicore__ void kda_solve_wu_wide(
     LocalTensor<float> af = bAf.Get<float>(), eye = bEye.Get<float>();
     LocalTensor<bfloat16_t> ab = bAb.Get<bfloat16_t>();
     GlobalTensor<float> L, Eye;
+#ifndef KDA_950_MIXED_SOLVE
     GlobalTensor<bfloat16_t> A16;
+#endif
 #if KDA_SOLVE_WIDE_SUBB > 1
     LocalTensor<float> l21f = bL21f.Get<float>();
     LocalTensor<bfloat16_t> l21b = bL21b.Get<bfloat16_t>();
     LocalTensor<float> zf = bZf.Get<float>();
     LocalTensor<bfloat16_t> zrow = bZb.Get<bfloat16_t>();
+#ifndef KDA_950_MIXED_SOLVE
     GlobalTensor<bfloat16_t> Lneg;
     Lneg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(pLneg));
 #endif
+#endif
     L.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(pL));
     Eye.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(pEye));
+#ifndef KDA_950_MIXED_SOLVE
     A16.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(pA16));
+#endif
 
     DataCopy(eye, Eye[0], DataCopyParams(M, M / 8, 0, 0));
     for (int32_t i = 0; i < M; ++i) {
@@ -150,6 +168,25 @@ extern "C" __global__ __aicore__ void kda_solve_wu_wide(
 
     SetFlag<HardEvent::V_MTE3>(e3);
     WaitFlag<HardEvent::V_MTE3>(e3);
+#ifdef KDA_950_MIXED_SOLVE
+    // Publish the two diagonal blocks and the upper zero block in Cube's NZ
+    // layout. Cube overwrites the lower-left block before multiplying W/U.
+    constexpr int Fractal = 16;
+    constexpr int diagonalGap = NC * M / Fractal - 1;
+    constexpr int compactGap = M / Fractal - 1;
+    for (int ch = 0; ch < NCH; ++ch) {
+        const int base = (l1Slot + ch) * kda950::InverseTile * sizeof(bfloat16_t);
+        LocalTensor<bfloat16_t> x(TPosition::A1, base, PC * PC);
+        LocalTensor<bfloat16_t> neg(TPosition::B1, base + PC * PC * 2, MM);
+        for (int k = 0; k < M; k += Fractal) {
+            DataCopy(x[(M + k) * PC], zrow[k], DataCopyParams(M, 1, compactGap, 0));
+            DataCopy(x[k * PC], ab[ch * M + k], DataCopyParams(M, 1, diagonalGap, 0));
+            DataCopy(x[(M + k) * PC + M * Fractal], ab[(NCH + ch) * M + k],
+                     DataCopyParams(M, 1, diagonalGap, 0));
+            DataCopy(neg[k * M], l21b[ch * MM + k], DataCopyParams(M, 1, compactGap, 0));
+        }
+    }
+#else
 #if KDA_SOLVE_WIDE_SUBB > 1
     // Zero both exports so the debug FP32 view agrees with the BF16 inverse
     // consumed by Cube.
@@ -180,5 +217,14 @@ extern "C" __global__ __aicore__ void kda_solve_wu_wide(
                  DataCopyParams(1, CE / 16, 0, 0));
     }
 #endif
+#endif
     PipeBarrier<PIPE_ALL>();
 }
+
+#ifndef KDA_950_MIXED_SOLVE
+extern "C" __global__ __aicore__ void kda_solve_wu_wide(
+    GM_ADDR pL, GM_ADDR pEye, GM_ADDR pA16, GM_ADDR pLneg, int32_t C) {
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    SolveWide(pL, pEye, C, GetBlockIdx() * NCH, pA16, pLneg);
+}
+#endif

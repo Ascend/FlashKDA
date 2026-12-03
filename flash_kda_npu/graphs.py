@@ -8,7 +8,7 @@ import threading
 import torch
 import torch_npu
 
-from .kda_fwd import _check_public_inputs, _run_ascendc
+from .kda_fwd import _check_public_inputs, _run_ascendc, _sequence_offsets
 
 
 class CapturedForward:
@@ -35,16 +35,16 @@ class CapturedForward:
 
 def capture_fwd(
     q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound=-5.0,
-    initial_state=None, final_state=None, *, warmup=3,
+    initial_state=None, final_state=None, *, cu_seqlens=None, warmup=3,
 ) -> CapturedForward:
-    """Warm up and capture a fixed-length forward with caller-owned buffers.
+    """Warm up and capture a forward with caller-owned buffers.
 
     Initial and final state must use separate storage. Capture executes the
     forward and synchronizes the device. Compilation and
     capture are one-time setup costs, excluded from replay timing. As with
-    ``fwd``, output tensors are written in place. Packed ``cu_seqlens`` and
-    changing shapes/addresses require the regular forward API. Stage profiling
-    must be disabled (``KDA_PROFILE=0``) during capture.
+    ``fwd``, output tensors are written in place. Packed boundaries are
+    snapshotted during setup. Capture again when the sequence layout changes.
+    Stage profiling must be disabled (``KDA_PROFILE=0``) during capture.
     """
     if os.environ.get("KDA_PROFILE", "0") == "1":
         raise ValueError("capture requires KDA_PROFILE=0 (stage profiling synchronizes)")
@@ -54,14 +54,17 @@ def capture_fwd(
         if initial_state.untyped_storage().data_ptr() == final_state.untyped_storage().data_ptr():
             raise ValueError("capture requires separate initial and final state storage")
     _check_public_inputs(q, k, v, g, beta, out, A_log, dt_bias,
-                         initial_state, final_state, None)
+                         initial_state, final_state, cu_seqlens)
     tensors = (q, k, v, g, beta, out, A_log, dt_bias, initial_state, final_state)
+    offsets = None if cu_seqlens is None else tuple(_sequence_offsets(cu_seqlens, q.shape[1]))
+    capture_metadata = {} if offsets is not None else None
 
     def run():
         # Use the execution layer directly: public fwd may enable automatic
         # capture, which would recursively enter this capture helper.
         _run_ascendc(q, k, v, g, beta, float(scale), out, A_log, dt_bias,
-                     float(lower_bound), initial_state, final_state, None)
+                     float(lower_bound), initial_state, final_state, cu_seqlens,
+                     offsets=offsets, capture_metadata=capture_metadata)
 
     with torch.npu.device(q.device):
         for _ in range(warmup):
@@ -70,7 +73,7 @@ def capture_fwd(
         graph = torch.npu.NPUGraph()
         with torch.npu.graph(graph):
             run()
-    return CapturedForward(graph, tensors, out, final_state)
+    return CapturedForward(graph, (tensors, capture_metadata), out, final_state)
 
 
 _LOCAL = threading.local()

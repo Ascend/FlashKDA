@@ -198,8 +198,9 @@ All tensors must satisfy the following requirements:
 For repeated fixed-length calls with stable tensor addresses, `KDA_AUTO_GRAPH=1`
 enables automatic graph capture and replay. Update inputs in place on the call's
 stream; packed inputs bypass this cache. Explicit capture is available through
-`flash_kda_npu.capture_fwd`. See the deep dive for graph ownership and
-synchronization requirements.
+`flash_kda_npu.capture_fwd`, including packed inputs via `cu_seqlens=`.
+Capture again when the sequence boundaries change. See the deep dive for graph
+ownership and synchronization requirements.
 
 ## Performance
 
